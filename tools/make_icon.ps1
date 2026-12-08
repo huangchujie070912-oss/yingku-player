@@ -1,6 +1,7 @@
 # Generate app_icon.ico if missing (CI: binary icon is not pushed via snapshot)
 $iconPath = "windows\runner\resources\app_icon.ico"
 if (Test-Path $iconPath) { Write-Host "icon exists"; exit 0 }
+New-Item -ItemType Directory -Force -Path (Split-Path $iconPath) | Out-Null
 Add-Type -AssemblyName System.Drawing
 $bmp = New-Object System.Drawing.Bitmap 256,256
 $g = [System.Drawing.Graphics]::FromImage($bmp)
