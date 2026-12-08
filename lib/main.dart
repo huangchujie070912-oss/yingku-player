@@ -6,6 +6,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'baidu.dart';
 import 'models.dart';
 import 'player_page.dart';
 import 'scanner.dart';
@@ -81,10 +82,13 @@ class _HomePageState extends State<HomePage> {
     final errors = <String>[];
     for (final source in store.sources) {
       try {
-        if (source.type == SourceType.local) {
-          all.addAll(await scanLocalFolder(source));
-        } else {
-          all.addAll(await WebDavClient(source).listVideos());
+        switch (source.type) {
+          case SourceType.local:
+            all.addAll(await scanLocalFolder(source));
+          case SourceType.webdav:
+            all.addAll(await WebDavClient(source).listVideos());
+          case SourceType.baidu:
+            all.addAll(await BaiduClient(source, store).listVideos());
         }
       } catch (e) {
         errors.add('${source.name}：$e');
@@ -120,16 +124,74 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _play(MediaItem item) async {
+    var playItem = item;
+    var headers = _headersFor(item);
+    final source = store.sources
+        .where((s) => s.id == item.sourceId)
+        .firstOrNull;
+    if (source != null && source.type == SourceType.baidu) {
+      try {
+        playItem = await _resolveBaiduItem(source, item);
+        headers = {'User-Agent': BaiduClient.userAgent};
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text('$e')));
+        }
+        return;
+      }
+    }
+    if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => PlayerPage(
-          item: item,
-          store: store,
-          httpHeaders: _headersFor(item),
-        ),
+        builder: (_) =>
+            PlayerPage(item: playItem, store: store, httpHeaders: headers),
       ),
     );
     if (mounted) setState(() {});
+  }
+
+  /// 百度条目播放前换 dlink；外挂字幕下载到临时文件加载。
+  Future<MediaItem> _resolveBaiduItem(
+    MediaSource source,
+    MediaItem item,
+  ) async {
+    final client = BaiduClient(source, store);
+    final fsId = int.tryParse(item.progressUri.replaceFirst('baidu://', ''));
+    if (fsId == null) throw BaiduException('百度网盘条目数据异常，请重新扫描');
+    final dlink = await client.getDlink(fsId);
+    String? subPath;
+    final subUri = item.progressSubtitleUri;
+    if (subUri != null && subUri.startsWith('baidu://')) {
+      final subFsId = int.tryParse(subUri.replaceFirst('baidu://', ''));
+      if (subFsId != null) {
+        try {
+          subPath = await client.downloadSubtitleToTemp(
+            subFsId,
+            'subtitle${subUri.hashCode}.srt',
+          );
+        } catch (_) {
+          subPath = null; // 字幕失败不阻塞播放
+        }
+      }
+    }
+    return MediaItem(
+      id: item.id,
+      sourceId: item.sourceId,
+      title: item.title,
+      year: item.year,
+      season: item.season,
+      episode: item.episode,
+      fileName: item.fileName,
+      playUri: dlink,
+      subtitleUri: subPath,
+      isRemote: true,
+      posterUrl: item.posterUrl,
+      overview: item.overview,
+      rating: item.rating,
+      storageUri: item.progressUri,
+      storageSubtitleUri: item.progressSubtitleUri,
+    );
   }
 
   Future<void> _playProgress(PlayProgress p) async {
@@ -141,6 +203,8 @@ class _HomePageState extends State<HomePage> {
       subtitleUri: p.subtitleUri,
       posterUrl: p.posterUrl,
       isRemote: p.isRemote,
+      storageUri: p.playUri,
+      storageSubtitleUri: p.subtitleUri,
     );
     await _play(item);
   }
@@ -241,7 +305,7 @@ class _HomePageState extends State<HomePage> {
           child: _items.isEmpty && !_loading
               ? const Center(
                   child: Text(
-                    '还没有影片\n去「来源」添加本地文件夹或 WebDAV',
+                    '还没有影片\n去「来源」添加本地文件夹、WebDAV 或百度网盘',
                     textAlign: TextAlign.center,
                     style: TextStyle(color: Colors.white54, fontSize: 16),
                   ),
@@ -350,13 +414,20 @@ class _HomePageState extends State<HomePage> {
             [
               if (item.year != null) '${item.year}',
               if (item.rating != null) '★ ${item.rating!.toStringAsFixed(1)}',
-              if (item.isRemote) 'WebDAV',
+              if (item.isRemote) _remoteLabel(item),
             ].join(' · '),
             style: const TextStyle(color: Colors.white54, fontSize: 12),
           ),
         ],
       ),
     );
+  }
+
+  String _remoteLabel(MediaItem item) {
+    final source = store.sources
+        .where((s) => s.id == item.sourceId)
+        .firstOrNull;
+    return source?.type == SourceType.baidu ? '百度网盘' : 'WebDAV';
   }
 
   Widget _continueCard(PlayProgress p) {
@@ -413,6 +484,12 @@ class _HomePageState extends State<HomePage> {
               label: const Text('添加 WebDAV'),
               onPressed: _addWebDav,
             ),
+            const SizedBox(width: 12),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.cloud_queue),
+              label: const Text('添加百度网盘'),
+              onPressed: () => _addBaidu(),
+            ),
           ],
         ),
         const SizedBox(height: 20),
@@ -421,19 +498,40 @@ class _HomePageState extends State<HomePage> {
         for (final s in store.sources)
           Card(
             child: ListTile(
-              leading: Icon(
-                s.type == SourceType.local ? Icons.folder : Icons.cloud,
-              ),
+              leading: Icon(switch (s.type) {
+                SourceType.local => Icons.folder,
+                SourceType.webdav => Icons.cloud,
+                SourceType.baidu => Icons.cloud_queue,
+              }),
               title: Text(s.name),
-              subtitle: Text(s.location),
-              trailing: IconButton(
-                icon: const Icon(Icons.delete_outline),
-                tooltip: '移除来源',
-                onPressed: () async {
-                  store.sources.remove(s);
-                  await store.save();
-                  _refresh();
-                },
+              subtitle: Text(
+                s.type == SourceType.baidu
+                    ? '百度网盘专属目录 /apps/${s.appName}'
+                          '${s.accessToken.isEmpty ? '（未授权）' : '（已授权）'}'
+                    : s.location,
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (s.type == SourceType.baidu)
+                    IconButton(
+                      icon: const Icon(Icons.key_outlined),
+                      tooltip: '重新授权',
+                      onPressed: () => _addBaidu(existing: s),
+                    ),
+                  IconButton(
+                    icon: const Icon(Icons.delete_outline),
+                    tooltip: '移除来源',
+                    onPressed: () async {
+                      // 移除来源同时清掉其密钥/token（存在来源记录里）
+                      // 与该来源的播放进度。
+                      store.sources.remove(s);
+                      store.progress.removeWhere((_, p) => p.sourceId == s.id);
+                      await store.save();
+                      _refresh();
+                    },
+                  ),
+                ],
               ),
             ),
           ),
@@ -522,6 +620,146 @@ class _HomePageState extends State<HomePage> {
     _refresh();
   }
 
+  /// 添加/重新授权百度网盘来源（官方开放平台，专属目录）。
+  Future<void> _addBaidu({MediaSource? existing}) async {
+    final appNameCtrl = TextEditingController(text: existing?.appName ?? '');
+    final appKeyCtrl = TextEditingController(text: existing?.appKey ?? '');
+    final secretCtrl = TextEditingController(text: existing?.secretKey ?? '');
+    final codeCtrl = TextEditingController();
+    String? dialogError;
+    var busy = false;
+    final done = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(existing == null ? '添加百度网盘' : '百度网盘重新授权'),
+          content: SizedBox(
+            width: 460,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '官方授权版只能访问专属目录：请先在 pan.baidu.com/union '
+                    '注册个人开发者并创建一个应用，然后把片子复制到网盘的'
+                    '「我的应用数据/应用名称」文件夹。密钥只保存在本机。',
+                    style: TextStyle(color: Colors.white60, fontSize: 13),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: appNameCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '应用名称（app_name，与控制台一致）',
+                    ),
+                  ),
+                  TextField(
+                    controller: appKeyCtrl,
+                    decoration: const InputDecoration(labelText: 'AppKey'),
+                  ),
+                  TextField(
+                    controller: secretCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: 'SecretKey'),
+                  ),
+                  const SizedBox(height: 14),
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.open_in_browser),
+                    label: const Text('打开授权页面（扫码/登录）'),
+                    onPressed: () async {
+                      if (appKeyCtrl.text.trim().isEmpty) {
+                        setDialogState(() => dialogError = '请先填 AppKey');
+                        return;
+                      }
+                      setDialogState(() => dialogError = null);
+                      await openInBrowser(
+                        baiduAuthorizeUri(appKeyCtrl.text).toString(),
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    '在浏览器里登录百度账号并同意授权，页面会显示授权码，复制粘贴到下面：',
+                    style: TextStyle(color: Colors.white60, fontSize: 13),
+                  ),
+                  TextField(
+                    controller: codeCtrl,
+                    decoration: const InputDecoration(labelText: '授权码'),
+                  ),
+                  if (dialogError != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      dialogError!,
+                      style: const TextStyle(color: Colors.redAccent),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: busy ? null : () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      final appName = appNameCtrl.text.trim();
+                      final appKey = appKeyCtrl.text.trim();
+                      final secret = secretCtrl.text.trim();
+                      final code = codeCtrl.text.trim();
+                      if (appName.isEmpty ||
+                          appKey.isEmpty ||
+                          secret.isEmpty ||
+                          code.isEmpty) {
+                        setDialogState(
+                          () => dialogError = '应用名称、AppKey、SecretKey、授权码都要填',
+                        );
+                        return;
+                      }
+                      setDialogState(() {
+                        busy = true;
+                        dialogError = null;
+                      });
+                      final source =
+                          existing ??
+                          MediaSource(
+                            id: DateTime.now().millisecondsSinceEpoch
+                                .toString(),
+                            type: SourceType.baidu,
+                            name: '百度网盘',
+                            location: '/apps/$appName',
+                            appName: appName,
+                            appKey: appKey,
+                            secretKey: secret,
+                          );
+                      try {
+                        await BaiduClient(source, store).exchangeCode(code);
+                      } catch (e) {
+                        setDialogState(() {
+                          busy = false;
+                          dialogError = '$e';
+                        });
+                        return;
+                      }
+                      if (existing == null) store.sources.add(source);
+                      await store.save();
+                      if (context.mounted) Navigator.pop(context, true);
+                    },
+              child: Text(busy ? '授权中…' : '完成授权'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (done == true) {
+      setState(() => _tab = 0);
+      _refresh();
+    }
+  }
+
   Widget _buildSettings() {
     final keyCtrl = TextEditingController(text: store.tmdbApiKey);
     return ListView(
@@ -585,7 +823,7 @@ class _HomePageState extends State<HomePage> {
         ),
         const SizedBox(height: 8),
         const Text(
-          '影库 0.1.0（第一期 MVP）。只播放你自己本地、NAS 与网盘账号里的文件。SMB、网盘授权、Emby/Jellyfin/Plex 直连排在第二期。',
+          '影库 0.2.0。只播放你自己本地、NAS 与网盘账号里的文件。百度网盘为官方授权版（专属目录）；SMB、其他网盘、Emby/Jellyfin/Plex 直连排在后续版本。',
           style: TextStyle(color: Colors.white60),
         ),
       ],

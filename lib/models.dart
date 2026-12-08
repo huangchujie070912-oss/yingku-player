@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-enum SourceType { local, webdav }
+enum SourceType { local, webdav, baidu }
 
 class MediaSource {
   MediaSource({
@@ -10,6 +10,12 @@ class MediaSource {
     required this.location,
     this.username = '',
     this.password = '',
+    this.appName = '',
+    this.appKey = '',
+    this.secretKey = '',
+    this.accessToken = '',
+    this.refreshToken = '',
+    this.tokenExpiresAtMs = 0,
   });
 
   final String id;
@@ -19,6 +25,14 @@ class MediaSource {
   final String username;
   final String password;
 
+  // 百度网盘开放平台（仅 type == baidu 时使用，只存本机）
+  final String appName;
+  final String appKey;
+  final String secretKey;
+  String accessToken;
+  String refreshToken;
+  int tokenExpiresAtMs;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'type': type.name,
@@ -26,6 +40,12 @@ class MediaSource {
     'location': location,
     'username': username,
     'password': password,
+    if (appName.isNotEmpty) 'appName': appName,
+    if (appKey.isNotEmpty) 'appKey': appKey,
+    if (secretKey.isNotEmpty) 'secretKey': secretKey,
+    if (accessToken.isNotEmpty) 'accessToken': accessToken,
+    if (refreshToken.isNotEmpty) 'refreshToken': refreshToken,
+    if (tokenExpiresAtMs > 0) 'tokenExpiresAtMs': tokenExpiresAtMs,
   };
 
   factory MediaSource.fromJson(Map<String, dynamic> j) => MediaSource(
@@ -38,6 +58,12 @@ class MediaSource {
     location: j['location'] as String? ?? '',
     username: j['username'] as String? ?? '',
     password: j['password'] as String? ?? '',
+    appName: j['appName'] as String? ?? '',
+    appKey: j['appKey'] as String? ?? '',
+    secretKey: j['secretKey'] as String? ?? '',
+    accessToken: j['accessToken'] as String? ?? '',
+    refreshToken: j['refreshToken'] as String? ?? '',
+    tokenExpiresAtMs: (j['tokenExpiresAtMs'] as num?)?.toInt() ?? 0,
   );
 }
 
@@ -56,6 +82,8 @@ class MediaItem {
     this.posterUrl,
     this.overview,
     this.rating,
+    this.storageUri,
+    this.storageSubtitleUri,
   });
 
   final String id;
@@ -71,6 +99,14 @@ class MediaItem {
   String? posterUrl;
   String? overview;
   double? rating;
+
+  /// 写入播放进度的稳定标识。百度 dlink 会过期，进度里存 baidu://fs_id，
+  /// 播放时再换新 dlink；为空时用 playUri / subtitleUri。
+  final String? storageUri;
+  final String? storageSubtitleUri;
+
+  String get progressUri => storageUri ?? playUri;
+  String? get progressSubtitleUri => storageSubtitleUri ?? subtitleUri;
 
   String get displayTitle {
     final b = StringBuffer(title);
