@@ -161,4 +161,63 @@ void main() {
       expect(dlink2, 'https://d.pcs.baidu.com/file/abc?access_token=at-1');
     });
   });
+
+  group('百度 HTTP 400 诊断与专属目录', () {
+    test('非 2xx body 含 errno/errmsg 拼进提示', () {
+      final e = baiduHttpError(400, '{"errno":-9,"errmsg":"file not exist"}');
+      expect(e, isNotNull);
+      expect(e!.errno, -9);
+      expect(e.message, contains('不存在'));
+      expect(e.message, contains('HTTP 400'));
+      expect(e.message, isNot(contains('access_token')));
+    });
+
+    test('非 2xx OAuth error body 交回调用方', () {
+      expect(
+        baiduHttpError(400, '{"error":"invalid_grant","error_description":"x"}'),
+        isNull,
+      );
+    });
+
+    test('非 2xx 无可解析 body 只报 HTTP 码', () {
+      final e = baiduHttpError(400, '<html>Bad Request</html>');
+      expect(e!.message, contains('HTTP 400'));
+      expect(e.errno, isNull);
+    });
+
+    test('目录不存在 errno 映射', () {
+      expect(baiduDirMissingErrnos, containsAll(<int>[-7, -9, 31066]));
+      expect(baiduErrnoMessage(-9, null), contains('不存在'));
+      expect(
+        () => parseBaiduListAll({'errno': -9, 'errmsg': 'not exist'}),
+        throwsA(
+          isA<BaiduException>().having((e) => e.errno, 'errno', -9),
+        ),
+      );
+    });
+
+    test('listall 请求带 web=1', () {
+      final uri = baiduListAllUri(
+        accessToken: 'at',
+        path: '/apps/yingku',
+        start: 0,
+        limit: 1000,
+      );
+      expect(uri.queryParameters['method'], 'listall');
+      expect(uri.queryParameters['web'], '1');
+      expect(uri.queryParameters['recursion'], '1');
+      expect(uri.queryParameters['path'], '/apps/yingku');
+    });
+
+    test('建目录请求构造', () {
+      final uri = baiduCreateDirUri('at');
+      expect(uri.path, '/rest/2.0/xpan/file');
+      expect(uri.queryParameters['method'], 'create');
+      final body = baiduCreateDirBody('/apps/yingku');
+      expect(body['path'], '/apps/yingku');
+      expect(body['isdir'], '1');
+      expect(body['rtype'], '0');
+      expect(baiduAlreadyExistsErrnos, contains(-8));
+    });
+  });
 }

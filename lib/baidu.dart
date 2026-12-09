@@ -15,9 +15,10 @@ import 'store.dart';
 /// 「我的应用数据/{app_name}」），用户需把片子复制到该目录。
 /// AppKey/SecretKey/token 只存本机 Store，不进仓库、不打日志。
 class BaiduException implements Exception {
-  BaiduException(this.message, {this.needReauth = false});
+  BaiduException(this.message, {this.needReauth = false, this.errno});
   final String message;
   final bool needReauth;
+  final int? errno;
   @override
   String toString() => message;
 }
@@ -38,6 +39,8 @@ String baiduErrnoMessage(int errno, String? errmsg) {
   const known = <int, String>{
     -6: '身份验证失败，授权可能已失效，请重新授权',
     -7: '文件或目录不存在（请确认片子已复制到「我的应用数据」专属文件夹）',
+    -8: '文件或目录已存在',
+    -9: '文件或目录不存在（请确认片子已复制到「我的应用数据」专属文件夹）',
     2: '参数错误',
     3: '接口不存在或未开通该权限',
     6: '无权限访问该接口',
@@ -86,6 +89,77 @@ Uri baiduRefreshUri({
   'client_secret': secretKey.trim(),
 });
 
+
+/// 目录不存在类 errno（专属目录尚未创建时 listall 可能返回）。
+/// -7/-9 为开放平台常见「文件或目录不存在」，31066 为「文件不存在」。
+const baiduDirMissingErrnos = <int>{-7, -9, 31066};
+
+/// 建目录时「已存在」类 errno，视为成功。-8 为已存在，
+/// 31061 为同名文件已存在类错误。
+const baiduAlreadyExistsErrnos = <int>{-8, 31061};
+
+/// listall 请求（官方文档形状：web=1&recursion=1 分页递归列目录）。
+Uri baiduListAllUri({
+  required String accessToken,
+  required String path,
+  required int start,
+  required int limit,
+}) => Uri.https('pan.baidu.com', '/rest/2.0/xpan/multimedia', {
+  'method': 'listall',
+  'path': path,
+  'web': '1',
+  'recursion': '1',
+  'start': '$start',
+  'limit': '$limit',
+  'access_token': accessToken,
+});
+
+/// filemetas 请求（取 dlink）。
+Uri baiduFileMetasUri({required String accessToken, required int fsId}) =>
+    Uri.https('pan.baidu.com', '/rest/2.0/xpan/multimedia', {
+      'method': 'filemetas',
+      'fsids': '[$fsId]',
+      'dlink': '1',
+      'access_token': accessToken,
+    });
+
+/// 建目录请求（xpan/file method=create，POST 表单）。
+Uri baiduCreateDirUri(String accessToken) =>
+    Uri.https('pan.baidu.com', '/rest/2.0/xpan/file', {
+      'method': 'create',
+      'access_token': accessToken,
+    });
+
+Map<String, String> baiduCreateDirBody(String path) => {
+  'path': path,
+  'isdir': '1',
+  'rtype': '0',
+};
+
+/// 解析非 2xx 响应体，拼可诊断的中文提示（绝不带 token/密钥）。
+/// 返回 null 表示响应体是 OAuth error JSON，应交回调用方解析。
+BaiduException? baiduHttpError(int statusCode, String body) {
+  try {
+    final j = jsonDecode(body);
+    if (j is Map<String, dynamic>) {
+      if (j.containsKey('error')) return null;
+      final errno = (j['errno'] as num?)?.toInt();
+      if (errno != null && errno != 0) {
+        return BaiduException(
+          '${baiduErrnoMessage(errno, j['errmsg'] as String?)}（HTTP $statusCode）',
+          needReauth: errno == -6 || errno == 111,
+          errno: errno,
+        );
+      }
+      final errmsg = j['errmsg'] as String?;
+      if (errmsg != null && errmsg.isNotEmpty) {
+        return BaiduException('百度网盘请求失败：$errmsg（HTTP $statusCode）');
+      }
+    }
+  } catch (_) {}
+  return BaiduException('百度网盘请求失败：HTTP $statusCode，请检查网络后重试');
+}
+
 /// 解析 token 接口响应；OAuth 错误响应抛中文提示（不带密钥内容）。
 BaiduToken parseBaiduToken(Map<String, dynamic> j) {
   final access = j['access_token'] as String?;
@@ -129,6 +203,7 @@ class BaiduEntry {
     throw BaiduException(
       baiduErrnoMessage(errno, j['errmsg'] as String?),
       needReauth: errno == -6 || errno == 111,
+      errno: errno,
     );
   }
   final entries = <BaiduEntry>[];
@@ -155,6 +230,7 @@ String parseBaiduDlink(Map<String, dynamic> j, String accessToken) {
     throw BaiduException(
       baiduErrnoMessage(errno, j['errmsg'] as String?),
       needReauth: errno == -6 || errno == 111,
+      errno: errno,
     );
   }
   final list = (j['list'] as List?) ?? [];
@@ -253,23 +329,35 @@ class BaiduClient {
 
   String get appDir => '/apps/${source.appName}';
 
-  Future<Map<String, dynamic>> _getJson(Uri uri) async {
-    final resp = await _http
-        .get(uri, headers: {'User-Agent': userAgent})
-        .timeout(const Duration(seconds: 30));
+  Map<String, dynamic> _decode(http.Response resp) {
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
-      // OAuth 错误也可能是 4xx + JSON，尽量解析出 error 字段。
-      try {
-        final j = jsonDecode(resp.body) as Map<String, dynamic>;
-        if (j.containsKey('error')) return j;
-      } catch (_) {}
-      throw BaiduException('百度网盘请求失败：HTTP ${resp.statusCode}，请检查网络后重试');
+      final err = baiduHttpError(resp.statusCode, resp.body);
+      if (err != null) throw err;
+      // OAuth error JSON：交回调用方（parseBaiduToken）出中文提示。
+      return jsonDecode(resp.body) as Map<String, dynamic>;
     }
     try {
       return jsonDecode(resp.body) as Map<String, dynamic>;
     } catch (_) {
       throw BaiduException('百度网盘返回了无法解析的数据，请稍后重试');
     }
+  }
+
+  Future<Map<String, dynamic>> _getJson(Uri uri) async {
+    final resp = await _http
+        .get(uri, headers: {'User-Agent': userAgent})
+        .timeout(const Duration(seconds: 30));
+    return _decode(resp);
+  }
+
+  Future<Map<String, dynamic>> _postJson(
+    Uri uri,
+    Map<String, String> body,
+  ) async {
+    final resp = await _http
+        .post(uri, headers: {'User-Agent': userAgent}, body: body)
+        .timeout(const Duration(seconds: 30));
+    return _decode(resp);
   }
 
   Future<void> _applyToken(BaiduToken t) async {
@@ -344,23 +432,83 @@ class BaiduClient {
     return j;
   }
 
+  Future<Map<String, dynamic>> _postApi(
+    Uri Function(String token) build,
+    Map<String, String> body,
+  ) async {
+    await _ensureToken();
+    var j = await _postJson(build(source.accessToken), body);
+    final errno = (j['errno'] as num?)?.toInt() ?? 0;
+    if (errno == 111 || errno == -6) {
+      await refreshToken();
+      j = await _postJson(build(source.accessToken), body);
+    }
+    return j;
+  }
+
+  /// 确保专属目录存在（用户还没复制文件时百度未必自动建）。
+  /// 只建自己 app 的目录；已存在视为成功。失败抛 BaiduException，
+  /// 由扫描流程决定是否阻塞（不阻塞，错误并入扫描提示）。
+  Future<void> ensureAppDir() async {
+    final j = await _postApi(
+      baiduCreateDirUri,
+      baiduCreateDirBody(appDir),
+    );
+    final errno = (j['errno'] as num?)?.toInt() ?? 0;
+    if (errno == 0 || baiduAlreadyExistsErrnos.contains(errno)) return;
+    throw BaiduException(
+      baiduErrnoMessage(errno, j['errmsg'] as String?),
+      needReauth: errno == -6 || errno == 111,
+      errno: errno,
+    );
+  }
+
   /// 递归扫描专属目录，返回视频条目（分页拉全）。
   Future<List<MediaItem>> listVideos() async {
+    String? ensureError;
+    try {
+      await ensureAppDir();
+    } on BaiduException catch (e) {
+      if (e.needReauth) rethrow;
+      ensureError = e.message;
+    }
     final all = <BaiduEntry>[];
     const limit = 1000;
     var start = 0;
     while (true) {
-      final j = await _api(
-        (token) => Uri.https('pan.baidu.com', '/rest/2.0/xpan/multimedia', {
-          'method': 'listall',
-          'path': appDir,
-          'recursion': '1',
-          'start': '$start',
-          'limit': '$limit',
-          'access_token': token,
-        }),
-      );
-      final page = parseBaiduListAll(j);
+      final Map<String, dynamic> j;
+      try {
+        j = await _api(
+          (token) => baiduListAllUri(
+            accessToken: token,
+            path: appDir,
+            start: start,
+            limit: limit,
+          ),
+        );
+      } on BaiduException catch (e) {
+        if (baiduDirMissingErrnos.contains(e.errno)) {
+          throw BaiduException(
+            '专属文件夹还不存在或为空，请先在百度网盘把片子复制到'
+            '「我的应用数据/${source.appName}」再刷新'
+            '${ensureError == null ? '' : '（建目录失败：$ensureError）'}',
+          );
+        }
+        rethrow;
+      }
+      final ({List<BaiduEntry> entries, bool hasMore}) page;
+      try {
+        page = parseBaiduListAll(j);
+      } on BaiduException catch (e) {
+        if (baiduDirMissingErrnos.contains(e.errno)) {
+          throw BaiduException(
+            '专属文件夹还不存在或为空，请先在百度网盘把片子复制到'
+            '「我的应用数据/${source.appName}」再刷新'
+            '${ensureError == null ? '' : '（建目录失败：$ensureError）'}',
+          );
+        }
+        rethrow;
+      }
       all.addAll(page.entries);
       if (!page.hasMore && page.entries.length < limit) break;
       if (page.entries.isEmpty) break;
@@ -373,12 +521,7 @@ class BaiduClient {
   /// 取文件 dlink（播放/下载地址，带 UA 请求头使用）。
   Future<String> getDlink(int fsId) async {
     final j = await _api(
-      (token) => Uri.https('pan.baidu.com', '/rest/2.0/xpan/multimedia', {
-        'method': 'filemetas',
-        'fsids': '[$fsId]',
-        'dlink': '1',
-        'access_token': token,
-      }),
+      (token) => baiduFileMetasUri(accessToken: token, fsId: fsId),
     );
     return parseBaiduDlink(j, source.accessToken);
   }
