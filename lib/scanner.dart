@@ -74,6 +74,7 @@ Future<List<MediaItem>> scanLocalFolder(MediaSource source) async {
       fileName: fileName,
       playUri: f.path,
       subtitleUri: subtitles[subKey],
+      folderPath: f.parent.path,
     );
   }).toList();
 }

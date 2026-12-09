@@ -84,6 +84,7 @@ class MediaItem {
     this.rating,
     this.storageUri,
     this.storageSubtitleUri,
+    this.folderPath = '',
   });
 
   final String id;
@@ -91,8 +92,8 @@ class MediaItem {
   final String title;
   final String playUri; // 本地文件路径或 http(s) URL
   final int? year;
-  final int? season;
-  final int? episode;
+  int? season;
+  int? episode;
   final String fileName;
   final String? subtitleUri;
   final bool isRemote;
@@ -105,11 +106,27 @@ class MediaItem {
   final String? storageUri;
   final String? storageSubtitleUri;
 
+  /// 文件所在文件夹路径（百度为 /apps/... 逻辑路径，本地为真实路径，
+  /// WebDAV 为 URL 路径）。分组整合以父文件夹为剧集组。
+  final String folderPath;
+
+  /// 分组后回填：所属剧集/电影组名与集号标签（如「第 3 集」），
+  /// 用于播放页标题与继续观看显示「剧名 + 集号」。
+  String? groupTitle;
+  String? episodeLabel;
+
   String get progressUri => storageUri ?? playUri;
   String? get progressSubtitleUri => storageSubtitleUri ?? subtitleUri;
 
   String get displayTitle {
-    final b = StringBuffer(title);
+    final base = (groupTitle != null && groupTitle!.isNotEmpty)
+        ? groupTitle!
+        : title;
+    if (episodeLabel != null && episodeLabel!.isNotEmpty) {
+      return '$base $episodeLabel';
+    }
+    if (groupTitle != null && groupTitle!.isNotEmpty) return base;
+    final b = StringBuffer(base);
     if (season != null && episode != null) {
       b.write(
         ' S${season.toString().padLeft(2, '0')}E${episode.toString().padLeft(2, '0')}',

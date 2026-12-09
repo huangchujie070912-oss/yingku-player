@@ -7,6 +7,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'baidu.dart';
+import 'detail_page.dart';
+import 'grouping.dart';
 import 'models.dart';
 import 'player_page.dart';
 import 'scanner.dart';
@@ -60,10 +62,13 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  List<MediaItem> _items = [];
+  List<MediaGroup> _groups = [];
   bool _loading = false;
   String? _error;
   int _tab = 0; // 0 媒体库 1 来源 2 设置
+  int _kindFilter = 0; // 0 全部 1 电影 2 电视剧
+  String _query = '';
+  final _searchCtrl = TextEditingController();
 
   Store get store => widget.store;
 
@@ -94,23 +99,45 @@ class _HomePageState extends State<HomePage> {
         errors.add('${source.name}：$e');
       }
     }
+    final groups = groupItems(all, rootFolders: _rootFolders());
     if (!mounted) return;
     setState(() {
-      _items = all;
+      _groups = groups;
       _loading = false;
       _error = errors.isEmpty ? null : errors.join('\n');
     });
-    _scrapeAll(all);
+    _scrapeAll(groups);
   }
 
-  Future<void> _scrapeAll(List<MediaItem> items) async {
+  Map<String, String> _rootFolders() => {
+    for (final s in store.sources)
+      s.id: switch (s.type) {
+        SourceType.local => s.location,
+        SourceType.baidu => '/apps/${s.appName}',
+        SourceType.webdav => Uri.decodeComponent(
+          Uri.tryParse(s.location)?.path ?? '',
+        ),
+      },
+  };
+
+  /// 按组串行刮削 + 限速；缓存命中不发请求。735 部量级靠缓存与
+  /// 批量刷新 UI 避免卡顿。
+  Future<void> _scrapeAll(List<MediaGroup> groups) async {
     final scraper = TmdbScraper(store);
     if (!scraper.enabled) return;
-    for (final item in items) {
-      await scraper.enrich(item);
-      if (mounted) setState(() {});
+    var sinceRefresh = 0;
+    for (final group in groups) {
+      final requested = await scraper.enrichGroup(group);
+      if (requested) {
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      }
+      if (++sinceRefresh >= 12) {
+        sinceRefresh = 0;
+        if (mounted) setState(() {});
+      }
     }
     await store.save();
+    if (mounted) setState(() {});
   }
 
   Map<String, String>? _headersFor(MediaItem item) {
@@ -144,11 +171,47 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) =>
-            PlayerPage(item: playItem, store: store, httpHeaders: headers),
+        builder: (_) => PlayerPage(
+          item: playItem,
+          store: store,
+          httpHeaders: headers,
+          onResolveRetry: (source != null && source.type == SourceType.baidu)
+              ? () async {
+                  final fresh = await _resolveBaiduItem(source, item);
+                  return (
+                    item: fresh,
+                    headers: {'User-Agent': BaiduClient.userAgent},
+                  );
+                }
+              : null,
+        ),
       ),
     );
     if (mounted) setState(() {});
+  }
+
+  Future<void> _openGroup(MediaGroup group) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => DetailPage(
+          group: group,
+          store: store,
+          sourceLabel: _sourceLabel(group.sourceId),
+          onPlay: _play,
+        ),
+      ),
+    );
+    if (mounted) setState(() {});
+  }
+
+  String _sourceLabel(String sourceId) {
+    final source = store.sources.where((s) => s.id == sourceId).firstOrNull;
+    return switch (source?.type) {
+      SourceType.baidu => '百度网盘',
+      SourceType.webdav => 'WebDAV',
+      SourceType.local => '本地',
+      null => '',
+    };
   }
 
   /// 百度条目播放前换 dlink；外挂字幕下载到临时文件加载。
@@ -176,22 +239,25 @@ class _HomePageState extends State<HomePage> {
       }
     }
     return MediaItem(
-      id: item.id,
-      sourceId: item.sourceId,
-      title: item.title,
-      year: item.year,
-      season: item.season,
-      episode: item.episode,
-      fileName: item.fileName,
-      playUri: dlink,
-      subtitleUri: subPath,
-      isRemote: true,
-      posterUrl: item.posterUrl,
-      overview: item.overview,
-      rating: item.rating,
-      storageUri: item.progressUri,
-      storageSubtitleUri: item.progressSubtitleUri,
-    );
+        id: item.id,
+        sourceId: item.sourceId,
+        title: item.title,
+        year: item.year,
+        season: item.season,
+        episode: item.episode,
+        fileName: item.fileName,
+        playUri: dlink,
+        subtitleUri: subPath,
+        isRemote: true,
+        posterUrl: item.posterUrl,
+        overview: item.overview,
+        rating: item.rating,
+        storageUri: item.progressUri,
+        storageSubtitleUri: item.progressSubtitleUri,
+        folderPath: item.folderPath,
+      )
+      ..groupTitle = item.groupTitle
+      ..episodeLabel = item.episodeLabel;
   }
 
   Future<void> _playProgress(PlayProgress p) async {
@@ -260,8 +326,22 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  List<MediaGroup> get _visibleGroups {
+    final q = _query.trim().toLowerCase();
+    return _groups.where((g) {
+      if (_kindFilter == 1 && g.isTv) return false;
+      if (_kindFilter == 2 && !g.isTv) return false;
+      if (q.isEmpty) return true;
+      if (g.title.toLowerCase().contains(q)) return true;
+      return g.items.any((e) => e.fileName.toLowerCase().contains(q));
+    }).toList();
+  }
+
   Widget _buildLibrary() {
     final recent = store.recentProgress();
+    final visible = _visibleGroups;
+    final movieCount = _groups.where((g) => !g.isTv).length;
+    final tvCount = _groups.length - movieCount;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -275,7 +355,7 @@ class _HomePageState extends State<HomePage> {
               ),
               const SizedBox(width: 12),
               Text(
-                '${_items.length} 部',
+                '${_groups.length} 部（电影 $movieCount · 电视剧 $tvCount）',
                 style: const TextStyle(color: Colors.white54),
               ),
               const Spacer(),
@@ -292,6 +372,47 @@ class _HomePageState extends State<HomePage> {
             ],
           ),
         ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(24, 4, 24, 8),
+          child: Row(
+            children: [
+              SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment(value: 0, label: Text('全部')),
+                  ButtonSegment(value: 1, label: Text('电影')),
+                  ButtonSegment(value: 2, label: Text('电视剧')),
+                ],
+                selected: {_kindFilter},
+                onSelectionChanged: (v) =>
+                    setState(() => _kindFilter = v.first),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: TextField(
+                  controller: _searchCtrl,
+                  decoration: InputDecoration(
+                    hintText: '搜索剧名/片名…',
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    isDense: true,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(24),
+                    ),
+                    suffixIcon: _query.isEmpty
+                        ? null
+                        : IconButton(
+                            icon: const Icon(Icons.clear, size: 18),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() => _query = '');
+                            },
+                          ),
+                  ),
+                  onChanged: (v) => setState(() => _query = v),
+                ),
+              ),
+            ],
+          ),
+        ),
         if (_error != null)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -302,7 +423,7 @@ class _HomePageState extends State<HomePage> {
           ),
         if (_loading) const LinearProgressIndicator(),
         Expanded(
-          child: _items.isEmpty && !_loading
+          child: _groups.isEmpty && !_loading
               ? const Center(
                   child: Text(
                     '还没有影片\n去「来源」添加本地文件夹、WebDAV 或百度网盘',
@@ -310,50 +431,78 @@ class _HomePageState extends State<HomePage> {
                     style: TextStyle(color: Colors.white54, fontSize: 16),
                   ),
                 )
-              : ListView(
-                  padding: const EdgeInsets.all(24),
-                  children: [
-                    if (recent.isNotEmpty) ...[
-                      const Text(
-                        '继续观看',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      SizedBox(
-                        height: 150,
-                        child: ListView.separated(
-                          scrollDirection: Axis.horizontal,
-                          itemCount: recent.length,
-                          separatorBuilder: (_, _) => const SizedBox(width: 14),
-                          itemBuilder: (context, i) => _continueCard(recent[i]),
-                        ),
-                      ),
-                      const SizedBox(height: 28),
-                      const Text(
-                        '全部影片',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                    ],
-                    GridView.builder(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      gridDelegate:
-                          const SliverGridDelegateWithMaxCrossAxisExtent(
-                            maxCrossAxisExtent: 190,
-                            childAspectRatio: 0.62,
-                            crossAxisSpacing: 16,
-                            mainAxisSpacing: 16,
+              : CustomScrollView(
+                  slivers: [
+                    if (recent.isNotEmpty && _query.isEmpty) ...[
+                      const SliverToBoxAdapter(
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(24, 12, 24, 12),
+                          child: Text(
+                            '继续观看',
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                            ),
                           ),
-                      itemCount: _items.length,
-                      itemBuilder: (context, i) => _posterCard(_items[i]),
+                        ),
+                      ),
+                      SliverToBoxAdapter(
+                        child: SizedBox(
+                          height: 150,
+                          child: ListView.separated(
+                            scrollDirection: Axis.horizontal,
+                            padding: const EdgeInsets.symmetric(horizontal: 24),
+                            itemCount: recent.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(width: 14),
+                            itemBuilder: (context, i) =>
+                                _continueCard(recent[i]),
+                          ),
+                        ),
+                      ),
+                    ],
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(24, 20, 24, 12),
+                        child: Text(
+                          switch (_kindFilter) {
+                            1 => '电影（$movieCount 部）',
+                            2 => '电视剧（$tvCount 部）',
+                            _ => '全部影片（${visible.length} 部）',
+                          },
+                          style: const TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
                     ),
+                    if (visible.isEmpty)
+                      const SliverToBoxAdapter(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text(
+                            '没有符合条件的影片，换个关键词试试',
+                            style: TextStyle(color: Colors.white54),
+                          ),
+                        ),
+                      )
+                    else
+                      // SliverGrid.builder 懒加载：735 部也只构建可见卡片
+                      SliverPadding(
+                        padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+                        sliver: SliverGrid.builder(
+                          gridDelegate:
+                              const SliverGridDelegateWithMaxCrossAxisExtent(
+                                maxCrossAxisExtent: 190,
+                                childAspectRatio: 0.62,
+                                crossAxisSpacing: 16,
+                                mainAxisSpacing: 16,
+                              ),
+                          itemCount: visible.length,
+                          itemBuilder: (context, i) => _groupCard(visible[i]),
+                        ),
+                      ),
                   ],
                 ),
         ),
@@ -383,9 +532,9 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _posterCard(MediaItem item) {
+  Widget _groupCard(MediaGroup group) {
     return InkWell(
-      onTap: () => _play(item),
+      onTap: () => _openGroup(group),
       borderRadius: BorderRadius.circular(10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -393,41 +542,83 @@ class _HomePageState extends State<HomePage> {
           Expanded(
             child: ClipRRect(
               borderRadius: BorderRadius.circular(10),
-              child: item.posterUrl != null
-                  ? Image.network(
-                      item.posterUrl!,
-                      fit: BoxFit.cover,
-                      width: double.infinity,
-                      errorBuilder: (_, _, _) => _posterPlaceholder(item.title),
-                    )
-                  : _posterPlaceholder(item.title),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  group.posterUrl != null
+                      ? Image.network(
+                          group.posterUrl!,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) =>
+                              _posterPlaceholder(group.title),
+                        )
+                      : _posterPlaceholder(group.title),
+                  if (group.rating != null)
+                    Positioned(
+                      right: 6,
+                      bottom: 6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.72),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '★ ${group.rating!.toStringAsFixed(1)}',
+                          style: const TextStyle(
+                            color: Color(0xFFE8B34B),
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (group.isTv)
+                    Positioned(
+                      left: 6,
+                      top: 6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.72),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: const Text(
+                          '电视剧',
+                          style: TextStyle(color: Colors.white, fontSize: 11),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 8),
           Text(
-            item.displayTitle,
+            group.title,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 14),
           ),
           Text(
             [
-              if (item.year != null) '${item.year}',
-              if (item.rating != null) '★ ${item.rating!.toStringAsFixed(1)}',
-              if (item.isRemote) _remoteLabel(item),
-            ].join(' · '),
+              group.subtitle,
+              if (group.year != null && group.isTv) '${group.year}',
+              _sourceLabel(group.sourceId),
+            ].where((e) => e.isNotEmpty).join(' · '),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(color: Colors.white54, fontSize: 12),
           ),
         ],
       ),
     );
-  }
-
-  String _remoteLabel(MediaItem item) {
-    final source = store.sources
-        .where((s) => s.id == item.sourceId)
-        .firstOrNull;
-    return source?.type == SourceType.baidu ? '百度网盘' : 'WebDAV';
   }
 
   Widget _continueCard(PlayProgress p) {
@@ -800,7 +991,7 @@ class _HomePageState extends State<HomePage> {
                 if (!mounted) return;
                 ScaffoldMessenger.of(context)
                     .showSnackBar(const SnackBar(content: Text('已保存，正在刮削海报')));
-                _scrapeAll(_items);
+                _scrapeAll(_groups);
               },
               child: const Text('保存'),
             ),
@@ -823,7 +1014,7 @@ class _HomePageState extends State<HomePage> {
         ),
         const SizedBox(height: 8),
         const Text(
-          '影库 0.2.0。只播放你自己本地、NAS 与网盘账号里的文件。百度网盘为官方授权版（专属目录）；SMB、其他网盘、Emby/Jellyfin/Plex 直连排在后续版本。',
+          '影库 0.3.0。只播放你自己本地、NAS 与网盘账号里的文件。百度网盘为官方授权版（专属目录）；SMB、其他网盘、Emby/Jellyfin/Plex 直连排在后续版本。',
           style: TextStyle(color: Colors.white60),
         ),
       ],

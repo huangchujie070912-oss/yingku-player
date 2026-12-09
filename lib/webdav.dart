@@ -55,6 +55,9 @@ class WebDavClient {
                 fileName: name,
                 playUri: e.uri.toString(),
                 isRemote: true,
+                folderPath: Uri.decodeComponent(
+                  e.uri.path.substring(0, e.uri.path.lastIndexOf('/')),
+                ),
               ),
             );
           }

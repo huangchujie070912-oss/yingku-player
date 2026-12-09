@@ -89,7 +89,6 @@ Uri baiduRefreshUri({
   'client_secret': secretKey.trim(),
 });
 
-
 /// 目录不存在类 errno（专属目录尚未创建时 listall 可能返回）。
 /// -7/-9 为开放平台常见「文件或目录不存在」，31066 为「文件不存在」。
 const baiduDirMissingErrnos = <int>{-7, -9, 31066};
@@ -124,11 +123,11 @@ Uri baiduFileMetasUri({required String accessToken, required int fsId}) =>
     });
 
 /// 建目录请求（xpan/file method=create，POST 表单）。
-Uri baiduCreateDirUri(String accessToken) =>
-    Uri.https('pan.baidu.com', '/rest/2.0/xpan/file', {
-      'method': 'create',
-      'access_token': accessToken,
-    });
+Uri baiduCreateDirUri(String accessToken) => Uri.https(
+  'pan.baidu.com',
+  '/rest/2.0/xpan/file',
+  {'method': 'create', 'access_token': accessToken},
+);
 
 Map<String, String> baiduCreateDirBody(String path) => {
   'path': path,
@@ -296,6 +295,7 @@ List<MediaItem> baiduEntriesToItems(MediaSource source, List<BaiduEntry> all) {
         isRemote: true,
         storageUri: 'baidu://${e.fsId}',
         storageSubtitleUri: sub == null ? null : 'baidu://${sub.fsId}',
+        folderPath: _dirOf(e.path),
       ),
     );
   }
@@ -450,10 +450,7 @@ class BaiduClient {
   /// 只建自己 app 的目录；已存在视为成功。失败抛 BaiduException，
   /// 由扫描流程决定是否阻塞（不阻塞，错误并入扫描提示）。
   Future<void> ensureAppDir() async {
-    final j = await _postApi(
-      baiduCreateDirUri,
-      baiduCreateDirBody(appDir),
-    );
+    final j = await _postApi(baiduCreateDirUri, baiduCreateDirBody(appDir));
     final errno = (j['errno'] as num?)?.toInt() ?? 0;
     if (errno == 0 || baiduAlreadyExistsErrnos.contains(errno)) return;
     throw BaiduException(

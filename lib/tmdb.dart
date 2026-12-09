@@ -2,10 +2,12 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-import 'models.dart';
+import 'grouping.dart';
 import 'store.dart';
 
 /// TMDB 刮削：仅当用户在设置里填了自己的 API Key 时启用。
+/// 按组刮削（电视剧 search/tv、电影 search/movie），结果缓存到本机，
+/// 735 部量级也不会重复请求；调用方串行调用并限速。
 class TmdbScraper {
   TmdbScraper(this.store);
 
@@ -13,35 +15,40 @@ class TmdbScraper {
 
   bool get enabled => store.tmdbApiKey.trim().isNotEmpty;
 
-  /// 为条目补海报/简介/评分；命中缓存直接用，不重复请求。
-  Future<void> enrich(MediaItem item) async {
-    if (!enabled) return;
-    final key = Store.scrapeKey(item.title, item.year);
+  static String groupKey(MediaGroup g) =>
+      '${g.isTv ? 'tv' : 'movie'}|${g.title.toLowerCase()}|${g.year ?? ''}';
+
+  /// 为组补海报/简介/评分并同步到组内条目（继续观看用）。
+  /// 返回 true 表示发起了网络请求（调用方据此限速等待）。
+  Future<bool> enrichGroup(MediaGroup group) async {
+    if (!enabled) return false;
+    final key = groupKey(group);
     final cached = store.scrapeCache[key];
     if (cached != null) {
-      _apply(item, cached);
-      return;
+      _apply(group, cached);
+      return false;
     }
     try {
-      final isTv = item.season != null || item.episode != null;
       final uri = Uri.https(
         'api.themoviedb.org',
-        '/3/search/${isTv ? 'tv' : 'movie'}',
+        '/3/search/${group.isTv ? 'tv' : 'movie'}',
         {
           'api_key': store.tmdbApiKey.trim(),
-          'query': item.title,
+          'query': group.title,
           'language': 'zh-CN',
-          if (item.year != null && !isTv) 'year': '${item.year}',
-          if (item.year != null && isTv) 'first_air_date_year': '${item.year}',
+          if (group.year != null && !group.isTv) 'year': '${group.year}',
+          if (group.year != null && group.isTv)
+            'first_air_date_year': '${group.year}',
         },
       );
       final resp = await http.get(uri).timeout(const Duration(seconds: 15));
-      if (resp.statusCode != 200) return;
+      if (resp.statusCode != 200) return true;
       final j = jsonDecode(resp.body) as Map<String, dynamic>;
       final results = (j['results'] as List?) ?? [];
       if (results.isEmpty) {
+        // 未命中也缓存，避免每次刷新都重查
         store.scrapeCache[key] = {};
-        return;
+        return true;
       }
       final first = results.first as Map<String, dynamic>;
       final posterPath = first['poster_path'] as String?;
@@ -53,15 +60,22 @@ class TmdbScraper {
         'rating': (first['vote_average'] as num?)?.toDouble(),
       };
       store.scrapeCache[key] = data;
-      _apply(item, data);
+      _apply(group, data);
+      return true;
     } catch (_) {
       // 刮削失败不影响播放，海报保持占位。
+      return true;
     }
   }
 
-  void _apply(MediaItem item, Map<String, dynamic> data) {
-    item.posterUrl = data['posterUrl'] as String?;
-    item.overview = data['overview'] as String?;
-    item.rating = (data['rating'] as num?)?.toDouble();
+  void _apply(MediaGroup group, Map<String, dynamic> data) {
+    group.posterUrl = data['posterUrl'] as String?;
+    group.overview = data['overview'] as String?;
+    group.rating = (data['rating'] as num?)?.toDouble();
+    for (final item in group.items) {
+      item.posterUrl = group.posterUrl;
+      item.overview = group.overview;
+      item.rating = group.rating;
+    }
   }
 }

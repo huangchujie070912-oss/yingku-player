@@ -174,7 +174,10 @@ void main() {
 
     test('非 2xx OAuth error body 交回调用方', () {
       expect(
-        baiduHttpError(400, '{"error":"invalid_grant","error_description":"x"}'),
+        baiduHttpError(
+          400,
+          '{"error":"invalid_grant","error_description":"x"}',
+        ),
         isNull,
       );
     });
@@ -190,9 +193,7 @@ void main() {
       expect(baiduErrnoMessage(-9, null), contains('不存在'));
       expect(
         () => parseBaiduListAll({'errno': -9, 'errmsg': 'not exist'}),
-        throwsA(
-          isA<BaiduException>().having((e) => e.errno, 'errno', -9),
-        ),
+        throwsA(isA<BaiduException>().having((e) => e.errno, 'errno', -9)),
       );
     });
 
