@@ -159,8 +159,20 @@ int? detectEpisode(String fileName, ParsedName parsed) {
 /// 文件夹名清洗成组名（去噪音、保留年份）。parseFileName 按文件名
 /// 逻辑会吃掉最后一个点后段，补 .mkv 让年份等信息正常解析。
 ({String title, int? year}) cleanFolderName(String folderName) {
-  final p = parseFileName('$folderName.mkv');
-  return (title: p.title, year: p.year);
+  final c = cleanScrapeQuery(folderName);
+  if (c.query.isNotEmpty) return (title: c.query, year: c.year);
+  // 清洗后无片名（如文件夹就叫 4K.mkv）：显示保留原名去扩展名，不刮削
+  final display = folderName
+      .trim()
+      .replaceAll(
+        RegExp(
+          r'\.(mkv|mp4|avi|mov|rmvb|wmv|flv|webm|ts|m4v|iso)$',
+          caseSensitive: false,
+        ),
+        '',
+      )
+      .trim();
+  return (title: display.isEmpty ? folderName : display, year: null);
 }
 
 bool _isPureNumberTitle(String t) => RegExp(r'^\d+$').hasMatch(t.trim());

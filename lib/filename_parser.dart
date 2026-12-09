@@ -98,11 +98,11 @@ ParsedName parseFileName(String fileName) {
   if (dot > 0) name = name.substring(0, dot);
   // 去掉 [组名] (信息) 等括号内容，但保留年份括号先提取
   int? year;
-  final yearInParen = RegExp(r'[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]')
-      .firstMatch(name);
+  final yearInParen = RegExp(r'[\(\[【]\s*((?:19|20)\d{2})').firstMatch(name);
   if (yearInParen != null) year = int.parse(yearInParen.group(1)!);
   name = name.replaceAll(RegExp(r'\[[^\]]*\]'), ' ');
-  name = name.replaceAll(RegExp(r']*】'), ' ');
+  name = name.replaceAll(RegExp(r'【[^】]*】?'), ' ');
+  name = name.replaceAll(RegExp(r'【.*$'), ' ');
   name = name.replaceAll(RegExp(r'\([^)]*\)'), ' ');
   name = name.replaceAll(RegExp(r'[._]+'), ' ');
   name = name.replaceAll('-', ' ');
@@ -143,4 +143,62 @@ ParsedName parseFileName(String fileName) {
   var title = kept.join(' ').trim();
   if (title.isEmpty) title = fileName;
   return ParsedName(title: title, year: year, season: season, episode: episode);
+}
+
+/// 把脏组名/文件夹名清洗成 TMDB 搜索词，并单独提取年份。
+/// 真实样本：「1 英雄【2001」→(英雄,2001)；「2 猎ying1949 【2009」
+/// →(猎ying1949,2009)；「4K.mkv」→('',null) 表示无可搜片名，跳过刮削。
+({String query, int? year}) cleanScrapeQuery(String raw, {int? knownYear}) {
+  var s = raw.trim();
+  int? year = knownYear;
+  // 去视频扩展名（文件夹名偶尔带 .mkv 这类后缀）
+  s = s.replaceAll(
+    RegExp(
+      r'\.(mkv|mp4|avi|mov|rmvb|wmv|flv|webm|ts|m4v|iso)$',
+      caseSensitive: false,
+    ),
+    '',
+  );
+  // 括号里的年份优先提取（【2001 / [2001] / (2001) 及残缺括号）
+  final bracketYear = RegExp(r'[【\[\(]\s*((?:19|20)\d{2})').firstMatch(s);
+  if (bracketYear != null) year ??= int.parse(bracketYear.group(1)!);
+  // 去掉各类括号段（含残缺的【2001），括号内多为年份/字幕组信息
+  s = s.replaceAll(RegExp(r'【[^】]*】?'), ' ');
+  s = s.replaceAll(RegExp(r'\[[^\]]*\]?'), ' ');
+  s = s.replaceAll(RegExp(r'\([^)]*\)?'), ' ');
+  s = s.replaceAll(RegExp(r'[._]+'), ' ');
+  s = s.trim();
+  // 去首部序号：「1 英雄」「2 猎ying1949」「5、大M枪神」；
+  // 仅当后面含中文时才剥，避免误伤「3 Idiots」这类英文片名。
+  final lead = RegExp(r'^\d{1,3}[\s、.\-_]+(.+)$').firstMatch(s);
+  if (lead != null && RegExp(r'[一-鿿]').hasMatch(lead.group(1)!)) {
+    s = lead.group(1)!.trim();
+  }
+  final tokens = s.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+  final kept = <String>[];
+  for (final t in tokens) {
+    final lower = t.toLowerCase();
+    if (RegExp(r'^(19|20)\d{2}$').hasMatch(t)) {
+      year ??= int.parse(t);
+      break; // 独立年份之后通常全是规格噪音
+    }
+    if (_noise.contains(lower) ||
+        RegExp(r'^\d{3,4}p$', caseSensitive: false).hasMatch(t)) {
+      if (kept.isNotEmpty) break;
+      continue;
+    }
+    kept.add(t);
+  }
+  var query = kept.join(' ').trim();
+  query = query.replaceAll(RegExp(r'^[【】\[\]()（）\s]+|[【】\[\]()（）\s]+$'), '');
+  // 只剩数字/规格（如 4K）视为无片名
+  if (RegExp(r'^[\d\s]*$').hasMatch(query)) query = '';
+  return (query: query, year: query.isEmpty ? null : year);
+}
+
+/// 混排防和谐片名的兜底搜索词：只留中文（大M枪神→大枪神）。
+/// 中文不足 3 字返回空串（太短搜不准，不兜底）。
+String cjkOnlyQuery(String query) {
+  final cjk = RegExp(r'[一-鿿]').allMatches(query).map((m) => m.group(0)).join();
+  return (cjk.length >= 3 && cjk != query) ? cjk : '';
 }

@@ -69,6 +69,15 @@ class _HomePageState extends State<HomePage> {
   int _kindFilter = 0; // 0 全部 1 电影 2 电视剧
   String _query = '';
   final _searchCtrl = TextEditingController();
+  String? _scrapeError;
+  int _scrapeGen = 0;
+  late final _tmdbKeyCtrl = TextEditingController(text: store.tmdbApiKey);
+  late final _tmdbApiHostCtrl = TextEditingController(text: store.tmdbApiHost);
+  late final _tmdbImageHostCtrl = TextEditingController(
+    text: store.tmdbImageHost,
+  );
+  String? _tmdbTestResult;
+  bool _tmdbTesting = false;
 
   Store get store => widget.store;
 
@@ -120,15 +129,31 @@ class _HomePageState extends State<HomePage> {
       },
   };
 
-  /// 按组串行刮削 + 限速；缓存命中不发请求。735 部量级靠缓存与
-  /// 批量刷新 UI 避免卡顿。
+  /// 按组串行刮削 + 限速；缓存命中不发请求。失败原因汇总显示在
+  /// 媒体库顶部，不再静默（Key 无效/网络连不上要让用户看见）。
   Future<void> _scrapeAll(List<MediaGroup> groups) async {
+    final gen = ++_scrapeGen;
     final scraper = TmdbScraper(store);
-    if (!scraper.enabled) return;
+    if (!scraper.enabled) {
+      if (mounted && _scrapeError != null) {
+        setState(() => _scrapeError = null);
+      }
+      return;
+    }
+    if (mounted && _scrapeError != null) {
+      setState(() => _scrapeError = null);
+    }
+    String? firstError;
     var sinceRefresh = 0;
     for (final group in groups) {
-      final requested = await scraper.enrichGroup(group);
-      if (requested) {
+      if (gen != _scrapeGen) return; // 已有更新一轮刮削，旧的作废
+      final result = await scraper.enrichGroup(group);
+      if (result.error != null) {
+        firstError ??= result.error;
+        // Key 无效/连不上时继续刮只会重复失败，停下来报告
+        break;
+      }
+      if (result.requested) {
         await Future<void>.delayed(const Duration(milliseconds: 150));
       }
       if (++sinceRefresh >= 12) {
@@ -137,7 +162,12 @@ class _HomePageState extends State<HomePage> {
       }
     }
     await store.save();
-    if (mounted) setState(() {});
+    if (!mounted || gen != _scrapeGen) return;
+    setState(() {
+      _scrapeError = firstError == null
+          ? null
+          : '海报刮削失败：$firstError（到设置页可测试连接/填镜像）';
+    });
   }
 
   Map<String, String>? _headersFor(MediaItem item) {
@@ -419,6 +449,14 @@ class _HomePageState extends State<HomePage> {
             child: Text(
               _error!,
               style: const TextStyle(color: Colors.redAccent),
+            ),
+          ),
+        if (_scrapeError != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 4, 24, 0),
+            child: Text(
+              _scrapeError!,
+              style: const TextStyle(color: Colors.orangeAccent, fontSize: 13),
             ),
           ),
         if (_loading) const LinearProgressIndicator(),
@@ -951,8 +989,26 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<void> _saveTmdbSettings({bool rescrape = true}) async {
+    final newKey = _tmdbKeyCtrl.text.trim();
+    final newApiHost = _tmdbApiHostCtrl.text.trim();
+    final newImageHost = _tmdbImageHostCtrl.text.trim();
+    final changed =
+        newKey != store.tmdbApiKey ||
+        newApiHost != store.tmdbApiHost ||
+        newImageHost != store.tmdbImageHost;
+    store.tmdbApiKey = newKey;
+    store.tmdbApiHost = newApiHost;
+    store.tmdbImageHost = newImageHost;
+    if (changed) {
+      // Key/镜像变了，旧的未命中缓存作废，立即重试
+      TmdbScraper.clearMissCache(store);
+    }
+    await store.save();
+    if (rescrape) _scrapeAll(_groups);
+  }
+
   Widget _buildSettings() {
-    final keyCtrl = TextEditingController(text: store.tmdbApiKey);
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
@@ -967,36 +1023,102 @@ class _HomePageState extends State<HomePage> {
         ),
         const SizedBox(height: 8),
         const Text(
-          '填入你自己的 TMDB API Key 后，媒体库会自动匹配海报、简介和评分；不填则使用占位海报。Key 只保存在本机。申请地址：themoviedb.org 设置 → API。',
+          '填入你自己的 TMDB API Key（短的那串「API 密钥」，不是长的读访问令牌）后，媒体库会自动匹配海报、简介和评分；不填则使用占位海报。Key 只保存在本机。申请地址：themoviedb.org 设置 → API。官方域名连不上时，可填镜像地址。',
           style: TextStyle(color: Colors.white60),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _tmdbKeyCtrl,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: 'TMDB API Key',
+            border: OutlineInputBorder(),
+          ),
         ),
         const SizedBox(height: 12),
         Row(
           children: [
             Expanded(
               child: TextField(
-                controller: keyCtrl,
-                obscureText: true,
+                controller: _tmdbApiHostCtrl,
                 decoration: const InputDecoration(
-                  labelText: 'TMDB API Key',
+                  labelText: 'TMDB API 地址（可选）',
+                  hintText: 'api.themoviedb.org',
                   border: OutlineInputBorder(),
                 ),
               ),
             ),
             const SizedBox(width: 12),
-            FilledButton(
-              onPressed: () async {
-                store.tmdbApiKey = keyCtrl.text.trim();
-                await store.save();
-                if (!mounted) return;
-                ScaffoldMessenger.of(context)
-                    .showSnackBar(const SnackBar(content: Text('已保存，正在刮削海报')));
-                _scrapeAll(_groups);
-              },
-              child: const Text('保存'),
+            Expanded(
+              child: TextField(
+                controller: _tmdbImageHostCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'TMDB 图片地址（可选）',
+                  hintText: 'image.tmdb.org',
+                  border: OutlineInputBorder(),
+                ),
+              ),
             ),
           ],
         ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          children: [
+            FilledButton(
+              onPressed: () async {
+                await _saveTmdbSettings();
+                if (!mounted) return;
+                ScaffoldMessenger.of(context)
+                    .showSnackBar(const SnackBar(content: Text('已保存，正在刮削海报')));
+              },
+              child: const Text('保存并刮削'),
+            ),
+            OutlinedButton(
+              onPressed: _tmdbTesting
+                  ? null
+                  : () async {
+                      setState(() {
+                        _tmdbTesting = true;
+                        _tmdbTestResult = '正在测试连接…';
+                      });
+                      await _saveTmdbSettings(rescrape: false);
+                      final result = await TmdbScraper(store).testConnection();
+                      if (!mounted) return;
+                      setState(() {
+                        _tmdbTesting = false;
+                        _tmdbTestResult = result;
+                      });
+                    },
+              child: Text(_tmdbTesting ? '测试中…' : '测试连接'),
+            ),
+            OutlinedButton(
+              onPressed: () async {
+                await _saveTmdbSettings(rescrape: false);
+                final cleared = TmdbScraper.clearMissCache(store);
+                await store.save();
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('已清除 $cleared 条未命中缓存，正在重新刮削')),
+                );
+                _scrapeAll(_groups);
+              },
+              child: const Text('重新刮削'),
+            ),
+          ],
+        ),
+        if (_tmdbTestResult != null) ...[
+          const SizedBox(height: 10),
+          Text(
+            _tmdbTestResult!,
+            style: TextStyle(
+              color: _tmdbTestResult!.startsWith('连接成功')
+                  ? Colors.greenAccent
+                  : Colors.orangeAccent,
+            ),
+          ),
+        ],
         const SizedBox(height: 28),
         const Text(
           '快捷键',
@@ -1014,7 +1136,7 @@ class _HomePageState extends State<HomePage> {
         ),
         const SizedBox(height: 8),
         const Text(
-          '影库 0.3.0。只播放你自己本地、NAS 与网盘账号里的文件。百度网盘为官方授权版（专属目录）；SMB、其他网盘、Emby/Jellyfin/Plex 直连排在后续版本。',
+          '影库 0.3.1。只播放你自己本地、NAS 与网盘账号里的文件。百度网盘为官方授权版（专属目录）；SMB、其他网盘、Emby/Jellyfin/Plex 直连排在后续版本。',
           style: TextStyle(color: Colors.white60),
         ),
       ],

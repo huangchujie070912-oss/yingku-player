@@ -14,6 +14,10 @@ class Store {
   Map<String, PlayProgress> progress = {};
   String tmdbApiKey = '';
 
+  /// TMDB 镜像域名（留空用官方 api.themoviedb.org / image.tmdb.org），只存本机。
+  String tmdbApiHost = '';
+  String tmdbImageHost = '';
+
   /// 刮削缓存：cacheKey -> {posterUrl, overview, rating}
   Map<String, Map<String, dynamic>> scrapeCache = {};
 
@@ -35,6 +39,8 @@ class Store {
               PlayProgress.fromJson(e),
       };
       tmdbApiKey = j['tmdbApiKey'] as String? ?? '';
+      tmdbApiHost = j['tmdbApiHost'] as String? ?? '';
+      tmdbImageHost = j['tmdbImageHost'] as String? ?? '';
       scrapeCache = {
         for (final e in ((j['scrapeCache'] as Map?) ?? {}).entries)
           e.key as String: Map<String, dynamic>.from(e.value as Map),
@@ -50,6 +56,8 @@ class Store {
       'sources': sources.map((s) => s.toJson()).toList(),
       'progress': progress.values.map((p) => p.toJson()).toList(),
       'tmdbApiKey': tmdbApiKey,
+      'tmdbApiHost': tmdbApiHost,
+      'tmdbImageHost': tmdbImageHost,
       'scrapeCache': scrapeCache,
     };
     final tmp = File('${file.path}.tmp');
